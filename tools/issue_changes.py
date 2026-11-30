@@ -5,9 +5,10 @@ import json
 import os
 import re
 import subprocess
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
+from unicodedata import category, east_asian_width
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -19,6 +20,8 @@ CLOSE_MARKER = "<!-- issue-changes:closed -->"
 BRANCH_ISSUE = re.compile(r"^issue[-/]([1-9]\d*)(?:[-/]|$)", re.IGNORECASE)
 SENSITIVE_PATH = "tools/rclone.conf"
 COMMENT_BYTES = 55_000
+STATUS_LABELS = {"A": "🟢 新增", "M": "🟡 修改", "D": "🔴 删除"}
+TREE_FENCE = "```text\n"
 
 
 def git(*args, data=None):
@@ -94,12 +97,17 @@ def attributed_commits(before, after, branch_issue, repository):
 
 @lru_cache(maxsize=None)
 def empty_tree():
-    return decode(git("hash-object", "-w", "-t", "tree", "--stdin", data=b"")).strip()
+    return decode(git("hash-object", "-t", "tree", "--stdin", data=b"")).strip()
+
+
+@lru_cache(maxsize=None)
+def commit_parents(sha):
+    return decode(git("rev-list", "--parents", "-n", "1", sha)).split()[1:]
 
 
 @lru_cache(maxsize=None)
 def diff_args(sha):
-    parents = decode(git("rev-list", "--parents", "-n", "1", sha)).split()[1:]
+    parents = commit_parents(sha)
     return (
         "--attr-source=" + sha, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
         parents[0] if parents else empty_tree(), sha,
@@ -124,13 +132,15 @@ def file_changes(sha):
     for metadata, path in zip(raw[0::2], raw[1::2]):
         additions, deletions = counts[path]
         filename = decode(path)
+        _, _, old_oid, new_oid, status = decode(metadata).split()
+        if status not in STATUS_LABELS:
+            status = "M"
         if filename.lower() == SENSITIVE_PATH:
-            changes.append((filename, "hidden", 0, 0))
+            changes.append((filename, status, "hidden", 0, 0))
         elif additions == b"-":
-            _, _, old_oid, new_oid, _ = decode(metadata).split()
-            changes.append((filename, "binary", blob_size(old_oid), blob_size(new_oid)))
+            changes.append((filename, status, "binary", blob_size(old_oid), blob_size(new_oid)))
         else:
-            changes.append((filename, "text", int(additions), int(deletions)))
+            changes.append((filename, status, "text", int(additions), int(deletions)))
     return changes
 
 
@@ -140,17 +150,54 @@ def code(value):
     return "<code>" + html.escape(escaped).replace("|", "&#124;") + "</code>"
 
 
-def diff_preview(sha):
-    if not any(kind == "text" for _, kind, _, _ in file_changes(sha)):
-        return ""
-    patch = git(
-        *diff_args(sha), "--patch", "--no-color", "--",
-        ".", ":(exclude,top,icase,literal)" + SENSITIVE_PATH,
+def line_counts(added, removed):
+    counts = []
+    if added:
+        counts.append(f"+{added:,}")
+    if removed:
+        counts.append(f"−{removed:,}")
+    return (" / ".join(counts) or "0") + " 行"
+
+
+def tree_rows(tree, indent=""):
+    names = sorted(tree, key=lambda name: (not name.endswith("/"), name.casefold(), name))
+    for index, name in enumerate(names):
+        last = index == len(names) - 1
+        branch = "└── " if last else "├── "
+        escaped = json.dumps(name, ensure_ascii=False)[1:-1]
+        label = indent + branch + escaped
+        if name.endswith("/"):
+            yield label, None
+            yield from tree_rows(tree[name], indent + ("    " if last else "│   "))
+        else:
+            yield label, tree[name]
+
+
+def label_width(label):
+    return sum(
+        2 if east_asian_width(character) in ("F", "W") else 1
+        for character in label
+        if category(character) not in ("Mn", "Me", "Cf")
     )
-    preview = decode(patch[:10_000]).rstrip("\n")
-    fence = "`" * max(3, max((len(run) + 1 for run in re.findall(r"`+", preview)), default=3))
-    clipped = "\n\nDiff 预览已截断，完整 diff 可从上方提交链接查看。" if len(patch) > 10_000 else ""
-    return f"\n<details>\n<summary>查看 diff</summary>\n\n{fence}diff\n{preview}\n{fence}\n{clipped}\n</details>"
+
+
+def file_tree(entries):
+    tree = {}
+    for path, description in entries.items():
+        *directories, filename = path.split("/")
+        node = tree
+        for directory in directories:
+            node = node.setdefault(directory + "/", {})
+        node[filename] = description
+
+    rows = [(label, description, label_width(label)) for label, description in tree_rows(tree)]
+    status_column = max((width for _, description, width in rows if description is not None), default=0) + 2
+    lines = []
+    for label, description, width in rows:
+        if description is not None:
+            label += " " * (status_column - width) + description
+        lines.append(label)
+    return TREE_FENCE + ".\n" + "\n".join(lines) + "\n```"
 
 
 class GitHub:
@@ -203,14 +250,26 @@ class GitHub:
 
 
 def limited_markdown(heading, sections, footer, limit):
-    notice = "\n\n其余内容已截断，可从提交或对应的推送评论查看。"
+    notice = "\n\n受长度限制，仅显示部分记录。其余文件可从提交或推送记录查看。"
     remaining = limit - len((heading + footer + notice).encode())
     output = [heading]
     for section in sections:
-        remaining -= len(section.encode()) + 2
-        if remaining < 0:
+        size = len(section.encode()) + 2
+        if size > remaining:
+            if section.startswith(TREE_FENCE):
+                # End the code fence even when only part of a large tree fits.
+                available = remaining - len(("\n\n" + TREE_FENCE + "```").encode())
+                lines = []
+                for line in section.split("\n")[1:-1]:
+                    available -= len(line.encode()) + 1
+                    if available < 0:
+                        break
+                    lines.append(line + "\n")
+                if len(lines) > 1:
+                    output.append("\n\n" + TREE_FENCE + "".join(lines) + "```")
             output.append(notice)
             break
+        remaining -= size
         output.append("\n\n" + section)
     return "".join(output) + footer
 
@@ -229,31 +288,54 @@ def report_push(github, event):
         if "pull_request" in details:
             continue
 
-        summaries = []
-        previews = []
+        sections = []
         for sha in commits:
             link = f"[{sha[:7]}]({github.web}/commit/{sha})"
-            files = []
-            for path, kind, old, new in file_changes(sha):
+            changes = file_changes(sha)
+            counts = Counter(status for _, status, _, _, _ in changes)
+            overview = " · ".join(
+                f"{label} {counts[status]}" for status, label in STATUS_LABELS.items() if counts[status]
+            )
+            sections.append(f"**提交 {link}** · {overview or '无文件变更'}")
+            entries = {}
+            for path, status, kind, old, new in changes:
                 if kind == "text":
-                    change = f"+{old:,} / −{new:,} 行"
+                    change = line_counts(old, new)
                 elif kind == "binary":
                     change = f"{old:,} → {new:,} B（{new - old:+,} B）"
                     if old == new:
                         change += "，大小相同"
                 else:
                     change = "配置内容已隐藏"
-                files.append(f"- {code(path)} · {change}")
-            summaries.append(f"**提交 {link}**\n\n" + "\n".join(files))
-            preview = diff_preview(sha)
-            if preview:
-                previews.append(f"**提交 {link}**\n{preview}")
+                entries[path] = f"{STATUS_LABELS[status]} · {change}"
+            if entries:
+                sections.append(file_tree(entries))
 
         heading = f"### 推送变更 · #{issue}\n\n分支 {code(branch)}，关联 {len(commits)} 个提交。"
-        sections = summaries + previews
         github.upsert(issue, list(github.comments(issue)), marker, heading, sections)
         if github.request(f"/issues/{issue}")["state"] == "closed":
             report_close(github, issue)
+
+
+def combined_diff_url(github, commits):
+    if len(commits) == 1:
+        return f"{github.web}/commit/{next(iter(commits))}"
+
+    selected = set(commits)
+    first_parents = {parent for sha in selected for parent in commit_parents(sha)[:1]}
+    bases = first_parents - selected
+    tips = selected - first_parents
+    if len(bases) != 1 or len(tips) != 1:
+        return None
+
+    base = bases.pop()
+    tip = tips.pop()
+    # A merge can bring in commits between these endpoints that belong to other issues.
+    revision_range = f"{base}..{tip}"
+    reachable = git("rev-list", f"--max-count={len(selected) + 1}", revision_range)
+    if set(decode(reachable).split()) == selected:
+        return f"{github.web}/compare/{revision_range}"
+    return None
 
 
 def report_close(github, issue):
@@ -275,31 +357,47 @@ def report_close(github, issue):
         commits.update(dict.fromkeys(attributed.get(issue, [])))
         pushes.append(link)
 
-    totals = defaultdict(lambda: [0, 0, 0])
+    totals = defaultdict(lambda: [0, 0])
+    statuses = defaultdict(Counter)
     for sha in commits:
-        for path, kind, old, new in file_changes(sha):
+        for path, status, kind, old, new in file_changes(sha):
             total = totals[path, kind]
             total[0] += old if kind == "text" else new - old
             total[1] += new if kind == "text" else 0
-            total[2] += 1
+            statuses[path][status] += 1
 
     heading = (
         f"### 关闭汇总 · #{issue}\n\n"
-        f"{len(pushes) + len(unavailable)} 次推送，{len(commits)} 个去重提交，{len({path for path, _ in totals})} 个文件。"
+        f"{len(pushes) + len(unavailable)} 次推送，{len(commits)} 个去重提交，{len(statuses)} 个文件。"
     )
     sections = []
     if unavailable:
         sections.append("部分历史提交无法读取，仍可查看原评论。" + "、".join(unavailable))
     if not pushes:
         sections.append("当前没有可汇总的推送记录。")
-    for (path, kind), (first, second, count) in sorted(totals.items()):
+    diff_url = combined_diff_url(github, commits) if commits and not unavailable else None
+    if diff_url:
+        sections.append(f"[查看汇总 diff]({diff_url})")
+    details = defaultdict(list)
+    for (path, kind), (first, second) in sorted(totals.items()):
         if kind == "text":
-            change = f"文本累计 +{first:,} / −{second:,} 行"
+            change = "文本累计 " + line_counts(first, second)
         elif kind == "binary":
             change = f"非文本累计 {first:+,} B"
         else:
             change = "配置内容已隐藏"
-        sections.append(f"- {code(path)} · {change} · {count} 次变更")
+        details[path].append(change)
+    if details:
+        entries = {}
+        for path, counts in statuses.items():
+            operations = [
+                f"{label} {counts[status]} 次" for status, label in STATUS_LABELS.items() if counts[status]
+            ]
+            entries[path] = " · ".join(operations + details[path])
+        sections.append(file_tree(entries))
+    if commits and not diff_url:
+        sections.append("**逐提交 diff**")
+        sections.extend(f"- [{sha[:7]}]({github.web}/commit/{sha})" for sha in commits)
     if pushes:
         sections.append("**推送记录**")
         sections.extend(f"- {link}" for link in pushes)
