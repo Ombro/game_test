@@ -18,7 +18,8 @@ ZERO_SHA = "0" * 40
 PUSH_MARKER = re.compile(rf"<!-- issue-changes:push (\d+) ({SHA}) ({SHA})(?: (\d+))? -->")
 CLOSE_MARKER = "<!-- issue-changes:closed -->"
 COMMENT_BYTES = 55_000
-STATUS_LABELS = {"A": "🟢 新增", "M": "🟡 修改", "D": "🔴 删除"}
+STATUS_MARKS = {"A": ("🟢", "新增"), "M": ("🟡", "修改"), "D": ("🔴", "删除")}
+STATUS_LABELS = {status: " ".join(mark) for status, mark in STATUS_MARKS.items()}
 TREE_FENCE = "```text\n"
 
 
@@ -104,8 +105,8 @@ def file_changes(sha):
         _, _, old_oid, new_oid, status = decode(metadata).split()
         if status not in STATUS_LABELS:
             status = "M"
-        if additions == b"-":
-            changes.append((filename, status, "binary", blob_size(old_oid), blob_size(new_oid)))
+        if additions == b"-" or filename.lower().endswith(".svg"):
+            changes.append((filename, status, "bytes", blob_size(old_oid), blob_size(new_oid)))
         else:
             changes.append((filename, status, "text", int(additions), int(deletions)))
     return changes
@@ -318,13 +319,13 @@ def report_close(github, issue):
         pushes.append(link)
 
     totals = defaultdict(lambda: [0, 0])
-    statuses = defaultdict(Counter)
+    statuses = defaultdict(set)
     for sha in commits:
         for path, status, kind, old, new in file_changes(sha):
             total = totals[path, kind]
             total[0] += old if kind == "text" else new - old
             total[1] += new if kind == "text" else 0
-            statuses[path][status] += 1
+            statuses[path].add(status)
 
     heading = (
         f"### 关闭汇总 · #{issue}\n\n"
@@ -341,17 +342,16 @@ def report_close(github, issue):
     details = defaultdict(list)
     for (path, kind), (first, second) in sorted(totals.items()):
         if kind == "text":
-            change = "文本累计 " + line_counts(first, second)
+            change = line_counts(first, second)
         else:
-            change = f"非文本累计 {first:+,} B"
+            change = f"{first:+,} B"
         details[path].append(change)
     if details:
         entries = {}
-        for path, counts in statuses.items():
-            operations = [
-                f"{label} {counts[status]} 次" for status, label in STATUS_LABELS.items() if counts[status]
-            ]
-            entries[path] = " · ".join(operations + details[path])
+        for path, operations in statuses.items():
+            marks = " ".join(icon for status, (icon, _) in STATUS_MARKS.items() if status in operations)
+            entries[path] = " · ".join([marks, *details[path]])
+        sections.append(" · ".join(STATUS_LABELS.values()))
         sections.append(file_tree(entries))
     if commits and not diff_url:
         sections.append("**逐提交 diff**")
