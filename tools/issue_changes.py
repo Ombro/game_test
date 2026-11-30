@@ -10,6 +10,7 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 from unicodedata import category, east_asian_width
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
@@ -188,27 +189,18 @@ class GitHub:
                 break
             page += 1
 
-    def summary(self, issue):
-        for comment in self.comments(issue):
-            if comment["body"].startswith(CLOSE_MARKER + "\n"):
-                return comment
-        return None
+    def summaries(self, issue):
+        return [comment for comment in self.comments(issue) if comment["body"].startswith(CLOSE_MARKER + "\n")]
 
-    def publish_summary(self, issue, summary, commit_marker, heading, sections):
+    def publish_summary(self, issue, prefix, heading, sections):
         footer = f"\n\n[查看本次 Action 报告]({self.run_url})"
-        prefix = f"{CLOSE_MARKER}\n{commit_marker}\n{heading}"
-        body = limited_markdown(prefix, sections, footer, COMMENT_BYTES)
-
-        if summary:
-            comment = self.request(f"/issues/comments/{summary['id']}", "PATCH", {"body": body})
-        else:
-            comment = self.request(f"/issues/{issue}/comments", "POST", {"body": body})
+        body = limited_markdown(prefix + heading, sections, footer, COMMENT_BYTES)
 
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
             remaining = max(0, 950_000 - output.tell())
             if remaining > 250:
                 output.write(limited_markdown(heading, sections, "", remaining) + "\n\n")
-        return comment
+        return self.request(f"/issues/{issue}/comments", "POST", {"body": body})
 
 
 def limited_markdown(heading, sections, footer, limit):
@@ -254,14 +246,7 @@ def combined_diff_url(github, commits):
     return None
 
 
-def report_close(github, issue, head):
-    commits = attributed_commits(ZERO_SHA, head, github.repository).get(issue, {})
-    fingerprint = hashlib.sha256(" ".join(sorted(commits)).encode("ascii")).hexdigest()
-    commit_marker = f"<!-- issue-changes:commits {fingerprint} -->"
-    summary = github.summary(issue)
-    if summary and summary["body"].startswith(f"{CLOSE_MARKER}\n{commit_marker}\n"):
-        return summary
-
+def publish_new_summary(github, issue, prefix, commits):
     totals = defaultdict(lambda: [0, 0])
     statuses = defaultdict(set)
     for sha in commits:
@@ -301,7 +286,34 @@ def report_close(github, issue, head):
             entries[path] = " · ".join([marks, *details[path]])
         sections.append(" · ".join(STATUS_LABELS.values()))
         sections.append(file_tree(entries))
-    return github.publish_summary(issue, summary, commit_marker, heading, sections)
+    return github.publish_summary(issue, prefix, heading, sections)
+
+
+def report_close(github, issue, head, closed_at):
+    commits = attributed_commits(ZERO_SHA, head, github.repository).get(issue, {})
+    fingerprint = hashlib.sha256(" ".join(sorted(commits)).encode("ascii")).hexdigest()
+    commit_prefix = f"{CLOSE_MARKER}\n<!-- issue-changes:commits {fingerprint} "
+    prefix = f"{commit_prefix}closed-at={closed_at} -->\n"
+    previous = github.summaries(issue)
+    summary = previous[-1] if previous else None
+    previous_body = summary["body"] if summary else ""
+    # A retry of the same closure can finish cleanup using the already posted report.
+    if not previous_body.startswith(prefix):
+        if previous_body.startswith(commit_prefix):
+            body = prefix + previous_body.split("\n", 2)[2]
+            summary = github.request(f"/issues/{issue}/comments", "POST", {"body": body})
+        else:
+            summary = publish_new_summary(github, issue, prefix, commits)
+
+    # Keep the old report available until GitHub has accepted the replacement.
+    for comment in previous:
+        if comment["id"] != summary["id"]:
+            try:
+                github.request(f"/issues/comments/{comment['id']}", "DELETE")
+            except HTTPError as error:
+                if error.code != 404:
+                    raise
+    return summary
 
 
 def set_summary_pin(github, summary, pinned):
@@ -320,12 +332,12 @@ def main():
     issue = event["issue"]["number"]
     current = github.request(f"/issues/{issue}")
     if event["action"] == "closed" and current["state"] == "closed":
-        if event["issue"].get("closed_at") == current.get("closed_at"):
-            summary = report_close(github, issue, os.environ["GITHUB_SHA"])
+        closed_at = event["issue"].get("closed_at")
+        if closed_at == current.get("closed_at"):
+            summary = report_close(github, issue, os.environ["GITHUB_SHA"], closed_at)
             set_summary_pin(github, summary, pinned=True)
     elif event["action"] == "reopened" and current["state"] == "open":
-        summary = github.summary(issue)
-        if summary:
+        for summary in github.summaries(issue):
             set_summary_pin(github, summary, pinned=False)
 
 
