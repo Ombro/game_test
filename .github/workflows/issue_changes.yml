@@ -1,22 +1,19 @@
 name: Issue changes
 
 on:
-  push:
-    branches: [main]
   issues:
-    types: [closed]
+    types: [closed, reopened]
 
 permissions:
   contents: read
   issues: write
 
 concurrency:
-  group: issue-changes
+  group: issue-changes-${{ github.event.issue.number }}
   queue: max
 
 jobs:
   report:
-    if: github.event_name == 'issues' || !github.event.deleted
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

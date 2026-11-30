@@ -1,21 +1,20 @@
-"""Publish Git change reports for GitHub Issues from Actions events."""
+"""Publish and pin Git change summaries on GitHub Issue closure."""
 
+import hashlib
+import html
 import json
 import os
 import re
 import subprocess
-from collections import Counter, defaultdict
+from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 from unicodedata import category, east_asian_width
-from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
 SHA = r"[0-9a-f]{40}"
 ZERO_SHA = "0" * 40
-# Older comments can end with the Issue number inferred from a branch name.
-PUSH_MARKER = re.compile(rf"<!-- issue-changes:push (\d+) ({SHA}) ({SHA})(?: (\d+))? -->")
 CLOSE_MARKER = "<!-- issue-changes:closed -->"
 COMMENT_BYTES = 55_000
 STATUS_MARKS = {"A": ("🟢", "新增"), "M": ("🟡", "修改"), "D": ("🔴", "删除")}
@@ -45,23 +44,22 @@ def ensure_commit(sha):
 
 
 @lru_cache(maxsize=None)
-def attributed_commits(before, after, repository, legacy_branch_issue=0):
+def attributed_commits(before, after, repository):
     ensure_commit(after)
     revisions = [after]
     if before != ZERO_SHA:
         ensure_commit(before)
         revisions.append("^" + before)
-    fields = decode(git("log", "-z", "--reverse", "--topo-order", "--format=%H%x00%B", *revisions)).split("\0")
+    log = git("log", "-z", "--reverse", "--topo-order", "--format=%H%x00%s%x00%B", *revisions)
+    fields = decode(log).split("\0")
     reference = re.compile(
         rf"(?<![\w/#-])(?:{re.escape(repository)})?#([1-9]\d{{0,9}})\b", re.IGNORECASE
     )
-    issues = defaultdict(list)
-    for sha, message in zip(fields[0::2], fields[1::2]):
+    issues = defaultdict(dict)
+    for sha, subject, message in zip(fields[0::3], fields[1::3], fields[2::3]):
         numbers = {int(number) for number in reference.findall(message)}
-        if legacy_branch_issue:
-            numbers.add(legacy_branch_issue)
         for number in numbers:
-            issues[number].append(sha)
+            issues[number][sha] = subject
     return issues
 
 
@@ -167,8 +165,7 @@ class GitHub:
         self.repository = os.environ["GITHUB_REPOSITORY"]
         self.api = os.environ["GITHUB_API_URL"] + "/repos/" + self.repository
         self.web = os.environ["GITHUB_SERVER_URL"] + "/" + self.repository
-        self.run_id = os.environ["GITHUB_RUN_ID"]
-        self.run_url = self.web + "/actions/runs/" + self.run_id
+        self.run_url = self.web + "/actions/runs/" + os.environ["GITHUB_RUN_ID"]
         self.token = os.environ["GH_TOKEN"]
 
     def request(self, path, method="GET", body=None):
@@ -178,6 +175,8 @@ class GitHub:
             "Content-Type": "application/json",
         }, method=method, data=json.dumps(body).encode() if body is not None else None)
         with urlopen(request, timeout=30) as response:
+            if response.status == 204:
+                return None
             return json.load(response)
 
     def comments(self, issue):
@@ -189,19 +188,19 @@ class GitHub:
                 break
             page += 1
 
-    def upsert(self, issue, comments, marker, heading, sections):
-        footer = f"\n\n[查看本次 Action 报告]({self.run_url})"
-        prefix = marker + "\n" + heading
-        body = limited_markdown(prefix, sections, footer, COMMENT_BYTES)
-        marker_prefix = (
-            CLOSE_MARKER + "\n" if marker == CLOSE_MARKER else f"<!-- issue-changes:push {self.run_id} "
-        )
+    def summary(self, issue):
+        for comment in self.comments(issue):
+            if comment["body"].startswith(CLOSE_MARKER + "\n"):
+                return comment
+        return None
 
-        for comment in comments:
-            if comment["body"].startswith(marker_prefix):
-                if comment["body"] != body:
-                    comment = self.request(f"/issues/comments/{comment['id']}", "PATCH", {"body": body})
-                break
+    def publish_summary(self, issue, summary, commit_marker, heading, sections):
+        footer = f"\n\n[查看本次 Action 报告]({self.run_url})"
+        prefix = f"{CLOSE_MARKER}\n{commit_marker}\n{heading}"
+        body = limited_markdown(prefix, sections, footer, COMMENT_BYTES)
+
+        if summary:
+            comment = self.request(f"/issues/comments/{summary['id']}", "PATCH", {"body": body})
         else:
             comment = self.request(f"/issues/{issue}/comments", "POST", {"body": body})
 
@@ -213,7 +212,7 @@ class GitHub:
 
 
 def limited_markdown(heading, sections, footer, limit):
-    notice = "\n\n受长度限制，仅显示部分记录。其余文件可从提交或推送记录查看。"
+    notice = "\n\n受长度限制，仅显示部分记录。其余内容可从本次 Action 报告查看。"
     remaining = limit - len((heading + footer + notice).encode())
     output = [heading]
     for section in sections:
@@ -237,51 +236,7 @@ def limited_markdown(heading, sections, footer, limit):
     return "".join(output) + footer
 
 
-def report_push(github, event):
-    before, after = event["before"], event["after"]
-    attributed = attributed_commits(before, after, github.repository)
-    marker = f"<!-- issue-changes:push {github.run_id} {before} {after} -->"
-    for issue, commits in sorted(attributed.items()):
-        try:
-            details = github.request(f"/issues/{issue}")
-        except HTTPError as error:
-            if error.code != 404:
-                raise
-            continue
-        if "pull_request" in details:
-            continue
-
-        sections = []
-        for sha in commits:
-            link = f"[{sha[:7]}]({github.web}/commit/{sha})"
-            changes = file_changes(sha)
-            counts = Counter(status for _, status, _, _, _ in changes)
-            overview = " · ".join(
-                f"{label} {counts[status]}" for status, label in STATUS_LABELS.items() if counts[status]
-            )
-            sections.append(f"**提交 {link}** · {overview or '无文件变更'}")
-            entries = {}
-            for path, status, kind, old, new in changes:
-                if kind == "text":
-                    change = line_counts(old, new)
-                else:
-                    change = f"{old:,} → {new:,} B（{new - old:+,} B）"
-                    if old == new:
-                        change += "，大小相同"
-                entries[path] = f"{STATUS_LABELS[status]} · {change}"
-            if entries:
-                sections.append(file_tree(entries))
-
-        heading = f"### 推送变更 · #{issue}\n\n分支 `main`，关联 {len(commits)} 个提交。"
-        github.upsert(issue, list(github.comments(issue)), marker, heading, sections)
-        if github.request(f"/issues/{issue}")["state"] == "closed":
-            report_close(github, issue)
-
-
 def combined_diff_url(github, commits):
-    if len(commits) == 1:
-        return f"{github.web}/commit/{next(iter(commits))}"
-
     selected = set(commits)
     first_parents = {parent for sha in selected for parent in commit_parents(sha)[:1]}
     bases = first_parents - selected
@@ -299,24 +254,13 @@ def combined_diff_url(github, commits):
     return None
 
 
-def report_close(github, issue):
-    comments = list(github.comments(issue))
-    commits = {}
-    pushes = []
-    unavailable = []
-    for comment in comments:
-        marker = PUSH_MARKER.fullmatch(comment["body"].split("\n", 1)[0])
-        if not marker:
-            continue
-        _, before, after, legacy_branch_issue = marker.groups()
-        link = f"[推送 {after[:7]}]({comment['html_url']})"
-        try:
-            attributed = attributed_commits(before, after, github.repository, int(legacy_branch_issue or 0))
-        except subprocess.CalledProcessError:
-            unavailable.append(link)
-            continue
-        commits.update(dict.fromkeys(attributed.get(issue, [])))
-        pushes.append(link)
+def report_close(github, issue, head):
+    commits = attributed_commits(ZERO_SHA, head, github.repository).get(issue, {})
+    fingerprint = hashlib.sha256(" ".join(sorted(commits)).encode("ascii")).hexdigest()
+    commit_marker = f"<!-- issue-changes:commits {fingerprint} -->"
+    summary = github.summary(issue)
+    if summary and summary["body"].startswith(f"{CLOSE_MARKER}\n{commit_marker}\n"):
+        return summary
 
     totals = defaultdict(lambda: [0, 0])
     statuses = defaultdict(set)
@@ -329,16 +273,20 @@ def report_close(github, issue):
 
     heading = (
         f"### 关闭汇总 · #{issue}\n\n"
-        f"{len(pushes) + len(unavailable)} 次推送，{len(commits)} 个去重提交，{len(statuses)} 个文件。"
+        f"{len(commits)} 个关联提交，{len(statuses)} 个文件。"
     )
     sections = []
-    if unavailable:
-        sections.append("部分历史提交无法读取，仍可查看原评论。" + "、".join(unavailable))
-    if not pushes:
-        sections.append("当前没有可汇总的推送记录。")
-    diff_url = combined_diff_url(github, commits) if commits and not unavailable else None
+    if not commits:
+        sections.append("主干上暂无关联提交。")
+    diff_url = combined_diff_url(github, commits) if len(commits) > 1 else None
     if diff_url:
         sections.append(f"[查看汇总 diff]({diff_url})")
+    if commits:
+        sections.append("**逐提交 diff**")
+        sections.extend(
+            f"- [{sha[:7]}]({github.web}/commit/{sha}) · <code>{html.escape(subject)}</code>"
+            for sha, subject in commits.items()
+        )
     details = defaultdict(list)
     for (path, kind), (first, second) in sorted(totals.items()):
         if kind == "text":
@@ -353,29 +301,32 @@ def report_close(github, issue):
             entries[path] = " · ".join([marks, *details[path]])
         sections.append(" · ".join(STATUS_LABELS.values()))
         sections.append(file_tree(entries))
-    if commits and not diff_url:
-        sections.append("**逐提交 diff**")
-        sections.extend(f"- [{sha[:7]}]({github.web}/commit/{sha})" for sha in commits)
-    if pushes:
-        sections.append("**推送记录**")
-        sections.extend(f"- {link}" for link in pushes)
-    return github.upsert(issue, comments, CLOSE_MARKER, heading, sections)
+    return github.publish_summary(issue, summary, commit_marker, heading, sections)
+
+
+def set_summary_pin(github, summary, pinned):
+    path = f"/issues/comments/{summary['id']}"
+    if "pin" not in summary:
+        summary = github.request(path)
+    if bool(summary.get("pin")) != pinned:
+        github.request(path + "/pin", "PUT" if pinned else "DELETE")
 
 
 def main():
+    if os.environ["GITHUB_EVENT_NAME"] != "issues":
+        return
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     github = GitHub()
-    if os.environ["GITHUB_EVENT_NAME"] == "push":
-        report_push(github, event)
-    elif event["action"] == "closed":
-        issue = event["issue"]["number"]
-        if github.request(f"/issues/{issue}")["state"] == "closed":
-            summary = report_close(github, issue)
-            path = f"/issues/comments/{summary['id']}"
-            if "pin" not in summary:
-                summary = github.request(path)
-            if not summary.get("pin"):
-                github.request(path + "/pin", "PUT")
+    issue = event["issue"]["number"]
+    current = github.request(f"/issues/{issue}")
+    if event["action"] == "closed" and current["state"] == "closed":
+        if event["issue"].get("closed_at") == current.get("closed_at"):
+            summary = report_close(github, issue, os.environ["GITHUB_SHA"])
+            set_summary_pin(github, summary, pinned=True)
+    elif event["action"] == "reopened" and current["state"] == "open":
+        summary = github.summary(issue)
+        if summary:
+            set_summary_pin(github, summary, pinned=False)
 
 
 if __name__ == "__main__":

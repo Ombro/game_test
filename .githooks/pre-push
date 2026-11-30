@@ -1,0 +1,5 @@
+#!/bin/sh
+if command -v python >/dev/null 2>&1; then
+    exec python -B -X utf8 tools/check_push_issues.py "$@"
+fi
+exec python3 -B -X utf8 tools/check_push_issues.py "$@"

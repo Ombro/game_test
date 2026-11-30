@@ -128,9 +128,15 @@ Cfg.tables.tbItem / Cfg.get_item(1001)
 
 直接在 `main` 提交和推送，在提交信息中写 Issue 编号，例如 `调整作物配置 #42`。
 
-- 每次推送为每个关联的 Issue 发布一条评论。每个提交下方以文件树展示 🟢 新增、🟡 修改、🔴 删除，以及文本增删行数和图片或其他二进制文件变更前后的大小。SVG 图片也按字节统计。点击提交链接可在 GitHub 查看具体差异。
-- 关闭 Issue 时，Action 按提交 SHA 去重。文件树用圆点标记出现过的变更类型，并用 `行` 或 `B` 区分增删行数和字节差。汇总附上原推送评论链接，并自动置顶。重新打开再关闭会更新同一条汇总评论。
-- 关闭汇总中的「查看汇总 diff」链接可打开单个提交或连续提交的 GitHub 比较页。如果范围内夹有其他 Issue 的提交，汇总提供逐提交 diff 链接。
+- 关闭 Issue 时，Action 从主干提交历史查找关联提交，发布并置顶汇总。每笔提交显示可点击的短 SHA 和提交说明。连续的关联提交也会提供 GitHub 汇总 diff 链接。
+- 文件树用 🟢 新增、🟡 修改、🔴 删除标记变更类型，并用 `行` 或 `B` 区分增删行数和字节差。SVG 图片按字节统计。
+- 重新打开时只取消该汇总的置顶。再次关闭时，关联提交有变化才更新内容，关联提交相同时直接置顶原汇总。
 - 合并提交与第一父提交比较。重命名按旧路径删除、新路径新增统计。
 
 工作流使用 GitHub 自带的 `GITHUB_TOKEN`。将工作流和脚本提交到默认分支后，关闭 Issue 的事件即可触发汇总。
+
+### 本地推送检查
+
+在仓库中运行 `git config --local core.hooksPath .githooks` 启用检查。推送到 `origin/main` 前，hook 检查这次推送所引用的 Issue。有已关闭或无法验证的 Issue 时，Git 会中止推送。
+
+私有仓库的检查需要 GitHub Issues 读取权限。hook 使用当前环境的 `GH_TOKEN`、`GITHUB_TOKEN`，或 Git Credential Manager 中的 GitHub 登录。Git Bash 中可用 `git credential-manager github login` 登录。公开 Issue 也可匿名读取。
