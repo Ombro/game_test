@@ -1,0 +1,13 @@
+# Godot 4+ specific ignores
+.godot/
+/android/
+
+# 原始素材（aseprite/psd/ai、AI 生成中间图、音频母带）走 Backblaze B2，不进版本库
+# 只保留 .gdignore 占位，保证 clone 后 Godot 同样跳过该目录
+# 归属、同步与清单规则见 assets/AGENTS.md「原始素材（_raw/）」
+/assets/_raw/*
+!/assets/_raw/.gdignore
+
+# tools/ 下 Python 脚本的字节码缓存
+__pycache__/
+*.pyc

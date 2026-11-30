@@ -1,0 +1,2 @@
+# game/entities/projectiles —— 通用 projectile.tscn + projectile.gd。
+# 箭、子弹、法术弹共用这一个场景，速度/伤害/存活时间/贴图由 TbProjectile 数据驱动，不按弹种建场景。

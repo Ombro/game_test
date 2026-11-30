@@ -1,0 +1,8 @@
+{
+	"id": 1001,
+	"name": "木剑",
+	"quality": "White",
+	"price": 10,
+	"tags": ["weapon", "starter"],
+	"rewards": []
+}

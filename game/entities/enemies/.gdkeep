@@ -1,0 +1,3 @@
+# game/entities/enemies —— 敌人场景与 AI 状态机（idle / chase / attack / hurt / death）。
+# 一种敌人一个 enemy_{name}.tscn + 同目录脚本；共用的追击、受击、掉落逻辑放本目录的基类。
+# 武器：小怪固定（画进图集），精英按 grip 分层并在血量阈值换装，见 configs/AGENTS.md「敌人武器与握持」。

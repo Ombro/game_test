@@ -1,0 +1,48 @@
+[
+  {
+    "id": 1001,
+    "name": "木剑",
+    "quality": 0,
+    "price": 10,
+    "tags": [
+      "weapon",
+      "starter"
+    ],
+    "rewards": []
+  },
+  {
+    "id": 1002,
+    "name": "铁剑",
+    "quality": 1,
+    "price": 100,
+    "tags": [
+      "weapon"
+    ],
+    "rewards": [
+      {
+        "item_id": 2001,
+        "count": 1
+      }
+    ]
+  },
+  {
+    "id": 1003,
+    "name": "金币袋",
+    "quality": 2,
+    "price": 500,
+    "tags": [
+      "consumable",
+      "money"
+    ],
+    "rewards": [
+      {
+        "item_id": 3001,
+        "count": 1000
+      },
+      {
+        "item_id": 3002,
+        "count": 1
+      }
+    ]
+  }
+]

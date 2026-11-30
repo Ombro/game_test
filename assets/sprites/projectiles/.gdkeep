@@ -1,0 +1,3 @@
+# assets/sprites/projectiles —— 弹道：箭、子弹、法术弹的飞行与命中帧。
+# 与 effects/ 的区别：这里的图会被实例化成有碰撞与生命周期的实体；effects/ 只放纯装饰粒子。
+# 命名 proj_{对象}_{状态}_{序号}.png，例：proj_arrow_fly_00.png、proj_arrow_hit_00.png

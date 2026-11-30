@@ -1,0 +1,16 @@
+[
+  {
+    "server_name": "demo",
+    "max_level": 60,
+    "start_items": [
+      {
+        "item_id": 1001,
+        "count": 1
+      },
+      {
+        "item_id": 1003,
+        "count": 2
+      }
+    ]
+  }
+]

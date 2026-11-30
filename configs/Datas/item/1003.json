@@ -1,0 +1,11 @@
+{
+	"id": 1003,
+	"name": "金币袋",
+	"quality": "Blue",
+	"price": 500,
+	"tags": ["consumable", "money"],
+	"rewards": [
+		{"item_id": 3001, "count": 1000},
+		{"item_id": 3002, "count": 1}
+	]
+}

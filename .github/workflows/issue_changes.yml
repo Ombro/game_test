@@ -1,0 +1,28 @@
+name: Issue changes
+
+on:
+  push:
+    branches: ['**']
+  issues:
+    types: [closed]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: issue-changes
+  queue: max
+
+jobs:
+  report:
+    if: github.event_name == 'issues' || !github.event.deleted
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Report changes on the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/issue_changes.py

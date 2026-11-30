@@ -1,0 +1,35 @@
+<module name="demo">
+    <!-- 枚举：在数据里可以直接写枚举名（如 "Blue"）或枚举值 -->
+    <enum name="Quality" comment="品质">
+        <var name="White" value="0" comment="白"/>
+        <var name="Green" value="1" comment="绿"/>
+        <var name="Blue" value="2" comment="蓝"/>
+    </enum>
+
+    <!-- 结构体：可被表或其他结构体引用 -->
+    <bean name="Reward" comment="奖励">
+        <var name="item_id" type="int" comment="道具ID"/>
+        <var name="count" type="int" comment="数量"/>
+    </bean>
+
+    <bean name="Item" comment="道具">
+        <var name="id" type="int" comment="道具ID"/>
+        <var name="name" type="string" comment="名称"/>
+        <var name="quality" type="Quality" comment="品质"/>
+        <var name="price" type="int" comment="价格"/>
+        <var name="tags" type="list,string" comment="标签"/>
+        <var name="rewards" type="list,Reward" comment="使用后获得的奖励"/>
+    </bean>
+
+    <bean name="GlobalConfig" comment="全局配置">
+        <var name="server_name" type="string" comment="服务器名"/>
+        <var name="max_level" type="int" comment="等级上限"/>
+        <var name="start_items" type="list,Reward" comment="新角色初始道具"/>
+    </bean>
+
+    <!-- 普通 key-value 表：默认按第一个字段（id）建索引 -->
+    <table name="TbItem" value="Item" group="c,s" input="item" comment="道具表"/>
+
+    <!-- mode="one"：整个表只有一条记录，数据文件是一个 json 对象 -->
+    <table name="TbGlobalConfig" value="GlobalConfig" mode="one" group="c,s" input="global_config.json" comment="全局配置表"/>
+</module>

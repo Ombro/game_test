@@ -1,0 +1,10 @@
+{
+	"id": 1002,
+	"name": "铁剑",
+	"quality": "Green",
+	"price": 100,
+	"tags": ["weapon"],
+	"rewards": [
+		{"item_id": 2001, "count": 1}
+	]
+}

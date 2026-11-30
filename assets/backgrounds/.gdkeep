@@ -1,0 +1,3 @@
+# assets/backgrounds —— 整屏大图：标题画面、视差背景层、过场插画/CG。
+# 与 sprites/ 分开是因为导入设置相反：这里允许开 mipmap、允许 VRAM 压缩，单边上限 2048。
+# 挤到约 15 张再分 title/ parallax/ cutscenes/ 子目录。

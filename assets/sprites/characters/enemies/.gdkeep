@@ -1,0 +1,3 @@
+# assets/sprites/characters/enemies —— 敌人与野怪。4 向，但只用 3 张图：
+# down / up / side（side 只画朝右，朝左靠 flip_h 翻转）。帧格与 player 一致，脚底对齐格子底边。
+# 命名 enemy_{对象}_{动作}_{方向}_{序号}.png，例：enemy_slime_walk_side_00.png
