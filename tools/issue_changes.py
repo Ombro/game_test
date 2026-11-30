@@ -1,6 +1,5 @@
 """Publish Git change reports for GitHub Issues from Actions events."""
 
-import html
 import json
 import os
 import re
@@ -15,10 +14,9 @@ from urllib.request import Request, urlopen
 
 SHA = r"[0-9a-f]{40}"
 ZERO_SHA = "0" * 40
-PUSH_MARKER = re.compile(rf"<!-- issue-changes:push (\d+) ({SHA}) ({SHA}) (\d+) -->")
+# Older comments can end with the Issue number inferred from a branch name.
+PUSH_MARKER = re.compile(rf"<!-- issue-changes:push (\d+) ({SHA}) ({SHA})(?: (\d+))? -->")
 CLOSE_MARKER = "<!-- issue-changes:closed -->"
-BRANCH_ISSUE = re.compile(r"^issue[-/]([1-9]\d*)(?:[-/]|$)", re.IGNORECASE)
-SENSITIVE_PATH = "tools/rclone.conf"
 COMMENT_BYTES = 55_000
 STATUS_LABELS = {"A": "🟢 新增", "M": "🟡 修改", "D": "🔴 删除"}
 TREE_FENCE = "```text\n"
@@ -45,37 +43,8 @@ def ensure_commit(sha):
         git("fetch", "--no-tags", "origin", sha)
 
 
-def push_range(event):
-    branch = event["ref"][len("refs/heads/"):]
-    match = BRANCH_ISSUE.match(branch)
-    branch_issue = int(match.group(1)) if match else 0
-    before, after = event["before"], event["after"]
-    ensure_commit(after)
-    if before == ZERO_SHA:
-        default_branch = event["repository"]["default_branch"]
-        # The event's compare URL can retain the original base of a new branch.
-        comparison = re.search(
-            r"/compare/([0-9a-f]{7,40})\.{2,3}[0-9a-f]{7,40}$", event.get("compare", "")
-        )
-        if comparison:
-            base = subprocess.run(
-                ("git", "rev-parse", "--verify", comparison.group(1) + "^{commit}"),
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            )
-            if base.returncode == 0:
-                before = decode(base.stdout).strip()
-        if before == ZERO_SHA and branch != default_branch:
-            base = subprocess.run(
-                ("git", "merge-base", after, "refs/remotes/origin/" + default_branch),
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            )
-            if base.returncode == 0:
-                before = decode(base.stdout).strip()
-    return branch, before, after, branch_issue
-
-
 @lru_cache(maxsize=None)
-def attributed_commits(before, after, branch_issue, repository):
+def attributed_commits(before, after, repository, legacy_branch_issue=0):
     ensure_commit(after)
     revisions = [after]
     if before != ZERO_SHA:
@@ -88,8 +57,8 @@ def attributed_commits(before, after, branch_issue, repository):
     issues = defaultdict(list)
     for sha, message in zip(fields[0::2], fields[1::2]):
         numbers = {int(number) for number in reference.findall(message)}
-        if branch_issue:
-            numbers.add(branch_issue)
+        if legacy_branch_issue:
+            numbers.add(legacy_branch_issue)
         for number in numbers:
             issues[number].append(sha)
     return issues
@@ -135,19 +104,11 @@ def file_changes(sha):
         _, _, old_oid, new_oid, status = decode(metadata).split()
         if status not in STATUS_LABELS:
             status = "M"
-        if filename.lower() == SENSITIVE_PATH:
-            changes.append((filename, status, "hidden", 0, 0))
-        elif additions == b"-":
+        if additions == b"-":
             changes.append((filename, status, "binary", blob_size(old_oid), blob_size(new_oid)))
         else:
             changes.append((filename, status, "text", int(additions), int(deletions)))
     return changes
-
-
-def code(value):
-    # Keep file names and refs on one Markdown line, even if they contain control characters.
-    escaped = json.dumps(value, ensure_ascii=False)[1:-1]
-    return "<code>" + html.escape(escaped).replace("|", "&#124;") + "</code>"
 
 
 def line_counts(added, removed):
@@ -238,15 +199,16 @@ class GitHub:
         for comment in comments:
             if comment["body"].startswith(marker_prefix):
                 if comment["body"] != body:
-                    self.request(f"/issues/comments/{comment['id']}", "PATCH", {"body": body})
+                    comment = self.request(f"/issues/comments/{comment['id']}", "PATCH", {"body": body})
                 break
         else:
-            self.request(f"/issues/{issue}/comments", "POST", {"body": body})
+            comment = self.request(f"/issues/{issue}/comments", "POST", {"body": body})
 
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
             remaining = max(0, 950_000 - output.tell())
             if remaining > 250:
                 output.write(limited_markdown(heading, sections, "", remaining) + "\n\n")
+        return comment
 
 
 def limited_markdown(heading, sections, footer, limit):
@@ -275,9 +237,9 @@ def limited_markdown(heading, sections, footer, limit):
 
 
 def report_push(github, event):
-    branch, before, after, branch_issue = push_range(event)
-    attributed = attributed_commits(before, after, branch_issue, github.repository)
-    marker = f"<!-- issue-changes:push {github.run_id} {before} {after} {branch_issue} -->"
+    before, after = event["before"], event["after"]
+    attributed = attributed_commits(before, after, github.repository)
+    marker = f"<!-- issue-changes:push {github.run_id} {before} {after} -->"
     for issue, commits in sorted(attributed.items()):
         try:
             details = github.request(f"/issues/{issue}")
@@ -301,17 +263,15 @@ def report_push(github, event):
             for path, status, kind, old, new in changes:
                 if kind == "text":
                     change = line_counts(old, new)
-                elif kind == "binary":
+                else:
                     change = f"{old:,} → {new:,} B（{new - old:+,} B）"
                     if old == new:
                         change += "，大小相同"
-                else:
-                    change = "配置内容已隐藏"
                 entries[path] = f"{STATUS_LABELS[status]} · {change}"
             if entries:
                 sections.append(file_tree(entries))
 
-        heading = f"### 推送变更 · #{issue}\n\n分支 {code(branch)}，关联 {len(commits)} 个提交。"
+        heading = f"### 推送变更 · #{issue}\n\n分支 `main`，关联 {len(commits)} 个提交。"
         github.upsert(issue, list(github.comments(issue)), marker, heading, sections)
         if github.request(f"/issues/{issue}")["state"] == "closed":
             report_close(github, issue)
@@ -347,10 +307,10 @@ def report_close(github, issue):
         marker = PUSH_MARKER.fullmatch(comment["body"].split("\n", 1)[0])
         if not marker:
             continue
-        _, before, after, branch_issue = marker.groups()
+        _, before, after, legacy_branch_issue = marker.groups()
         link = f"[推送 {after[:7]}]({comment['html_url']})"
         try:
-            attributed = attributed_commits(before, after, int(branch_issue), github.repository)
+            attributed = attributed_commits(before, after, github.repository, int(legacy_branch_issue or 0))
         except subprocess.CalledProcessError:
             unavailable.append(link)
             continue
@@ -382,10 +342,8 @@ def report_close(github, issue):
     for (path, kind), (first, second) in sorted(totals.items()):
         if kind == "text":
             change = "文本累计 " + line_counts(first, second)
-        elif kind == "binary":
-            change = f"非文本累计 {first:+,} B"
         else:
-            change = "配置内容已隐藏"
+            change = f"非文本累计 {first:+,} B"
         details[path].append(change)
     if details:
         entries = {}
@@ -401,19 +359,23 @@ def report_close(github, issue):
     if pushes:
         sections.append("**推送记录**")
         sections.extend(f"- {link}" for link in pushes)
-    github.upsert(issue, comments, CLOSE_MARKER, heading, sections)
+    return github.upsert(issue, comments, CLOSE_MARKER, heading, sections)
 
 
 def main():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     github = GitHub()
     if os.environ["GITHUB_EVENT_NAME"] == "push":
-        if not event["deleted"]:
-            report_push(github, event)
+        report_push(github, event)
     elif event["action"] == "closed":
         issue = event["issue"]["number"]
         if github.request(f"/issues/{issue}")["state"] == "closed":
-            report_close(github, issue)
+            summary = report_close(github, issue)
+            path = f"/issues/comments/{summary['id']}"
+            if "pin" not in summary:
+                summary = github.request(path)
+            if not summary.get("pin"):
+                github.request(path + "/pin", "PUT")
 
 
 if __name__ == "__main__":

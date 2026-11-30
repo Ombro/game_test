@@ -2,7 +2,7 @@ name: Issue changes
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   issues:
     types: [closed]
 
